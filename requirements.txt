@@ -1,0 +1,5 @@
+# Versions used for the published results (Python 3.11, MySQL 8+)
+pandas==3.1.1
+openpyxl==3.1.5
+mysql-connector-python==26.10.0
+plotly==7.2.0

@@ -1,0 +1,7 @@
+# Dataset is downloaded by src/prepare_data.py (not stored in git)
+data/raw/*
+!data/raw/.gitkeep
+
+# Python and system files
+__pycache__/
+.DS_Store

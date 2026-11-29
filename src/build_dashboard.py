@@ -203,6 +203,55 @@ def chart_weekday_hour(r):
     return style(fig, height=300)
 
 
+def chart_basket(r):
+    df = r["products_bought_together"].head(10).iloc[::-1]
+    labels = df["product_a"].str.title() + "<br>+ " + df["product_b"].str.title()
+    fig = go.Figure(go.Bar(x=df["orders_together"], y=labels, orientation="h", marker=dict(color=BLUE, cornerradius=4),
+                           customdata=df[["pct_of_all_orders", "pct_of_a_orders_with_b", "lift"]],
+                           hovertemplate="%{y}<br>%{x:,} orders together (%{customdata[0]:.1f}% of all orders)<br>"
+                                         "%{customdata[1]:.0f}% of orders with the first product also had the second"
+                                         "<br>Lift %{customdata[2]:.1f}<extra></extra>"))
+    fig.update_xaxes(title="Orders containing both products", showgrid=True, gridcolor=GRID)
+    fig.update_yaxes(showgrid=False, tickfont=dict(size=11))
+    return style(fig, height=520)
+
+
+def chart_benford(r):
+    df = r["benford_first_digit"]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=df["first_digit"], y=df["actual_pct"], name="Order totals", marker=dict(color=BLUE, cornerradius=4),
+                         customdata=df["orders"],
+                         hovertemplate="Digit %{x}: %{y:.1f}% of order totals (%{customdata:,} orders)<extra></extra>"))
+    fig.add_trace(go.Scatter(x=df["first_digit"], y=df["benford_pct"], name="Expected by Benford's law", mode="lines+markers",
+                             line=dict(color=ORANGE, width=2), marker=dict(size=8, line=dict(color="white", width=2)),
+                             hovertemplate="Digit %{x}: %{y:.1f}% expected<extra></extra>"))
+    fig.update_xaxes(title="First digit of the order total", tickmode="linear", dtick=1)
+    fig.update_yaxes(ticksuffix="%")
+    return style(fig, legend=True)
+
+
+def chart_bands(r):
+    df = r["order_total_bands"]
+    colours = [ORANGE if 300 <= b < 320 else BLUE for b in df["band_start"]]   # highlight the unusual bands
+    fig = go.Figure(go.Bar(x=df["band_start"] + 5, y=df["orders"], marker=dict(color=colours, cornerradius=4),
+                           customdata=df["band_start"],
+                           hovertemplate="Orders from £%{customdata:.0f} to £%{customdata:.0f}+10: %{y:,}<extra></extra>"))
+    fig.update_xaxes(title="Order total (£10 bands)", tickprefix="£", dtick=50)
+    return style(fig)
+
+
+def table_unusual(r):
+    df = r["unusual_order_lines"].head(10)
+    rows = "".join(
+        f"<tr><td>{row.order_date}</td><td>{row.description.title()}</td><td class='num'>{row.quantity:,}</td>"
+        f"<td class='num'>{row.usual_quantity:,.0f}</td><td class='num'>{row.z_score:.0f}</td>"
+        f"<td class='num'>£{row.line_revenue:,.0f}</td><td>{row.cancelled_later}</td></tr>"
+        for row in df.itertuples())
+    return ("<div class='tbl-wrap'><table class='tbl'><thead><tr><th>Date</th><th>Product</th><th class='num'>Quantity</th>"
+            "<th class='num'>Usual</th><th class='num'>z-score</th><th class='num'>Value</th><th>Cancelled later</th>"
+            f"</tr></thead><tbody>{rows}</tbody></table></div>")
+
+
 # ---------------------------------------------------------------- 3. page
 def build_page(r: dict[str, pd.DataFrame]) -> str:
     yoy = r["year_over_year"].set_index("period")
@@ -222,6 +271,13 @@ def build_page(r: dict[str, pd.DataFrame]) -> str:
     canc_peak = canc_df.loc[canc_df["cancellation_rate_pct"].idxmax()]
     monthly = r["monthly_kpis"]
     peak = monthly.loc[monthly["revenue"].idxmax()]
+    top_pair = r["products_bought_together"].iloc[0]
+    benford = r["benford_first_digit"]
+    mad = benford["mean_absolute_deviation"].iloc[0]
+    odd_digit = benford.loc[(benford["actual_pct"] - benford["benford_pct"]).idxmax()]   # most over-represented digit
+    bands = r["order_total_bands"].set_index("band_start")["orders"]
+    band_ratio = bands.loc[[300, 310]].mean() / bands.loc[[280, 290]].mean()
+    flagged_lines = int(r["unusual_order_lines"]["total_flagged_lines"].iloc[0])
 
     def growth(v):
         sign = "+" if v >= 0 else ""
@@ -268,11 +324,31 @@ def build_page(r: dict[str, pd.DataFrame]) -> str:
          f"for 74,215 storage jars that was cancelled the same day.", chart_cancellations(r), ""),
         ("Q11", "When do customers place orders?",
          "Orders by weekday and hour (UK time). The shop takes almost no orders on Saturdays.", chart_weekday_hour(r), ""),
+        ("Q12", "Which products are bought together?",
+         f"{top_pair['product_a'].title()} and {top_pair['product_b'].title()} appear together in "
+         f"{top_pair['orders_together']:,} orders: {top_pair['pct_of_a_orders_with_b']:.0f}% of orders with the first also "
+         f"include the second. Most top pairs are the same item in different designs, so 'mix and match' bundles are a "
+         f"natural offer.", chart_basket(r), "wide"),
+        ("Q13 · Audit check", "Do order totals follow Benford's law?",
+         f"Not closely: the mean absolute deviation is {mad:.3f} (above 0.015 counts as not conforming). Totals starting "
+         f"with {int(odd_digit['first_digit'])} make up {odd_digit['actual_pct']:.0f}% of orders against "
+         f"{odd_digit['benford_pct']:.0f}% expected.", chart_benford(r), ""),
+        ("Q13b · Audit follow-up", "Where do the extra 3s come from?",
+         f"Orders of £300 to £320 are about {band_ratio:.1f} times as common as orders just below £300. Something seems "
+         f"to happen at £300 (for example a discount or delivery threshold), and an auditor would ask the business "
+         f"to explain it.", chart_bands(r), ""),
+        ("Q14 · Audit check", "Which order lines are unusually large?",
+         f"{flagged_lines:,} order lines are more than 10 standard deviations above their product's usual quantity. "
+         f"The check finds the 74,215-jar order on its own. One customer's large orders appear twice: cancelled in "
+         f"January, then placed again in April. The 10 largest by value:", table_unusual(r), "wide"),
     ]
     card_html = []
     for i, (q, title, insight, fig, size) in enumerate(cards):
-        div = fig.to_html(full_html=False, include_plotlyjs="cdn" if i == 0 else False,
-                          config={"displayModeBar": False, "responsive": True})
+        if isinstance(fig, str):                    # a ready-made HTML table instead of a chart
+            div = fig
+        else:
+            div = fig.to_html(full_html=False, include_plotlyjs="cdn" if i == 0 else False,
+                              config={"displayModeBar": False, "responsive": True})
         card_html.append(f'<section class="card {size}"><div class="q">{q}</div><h2>{title}</h2>'
                          f'<p class="insight">{insight}</p>{div}</section>')
 
@@ -311,6 +387,11 @@ TEMPLATE = """<!doctype html>
   .q {{ font-size:12px; font-weight:700; color:var(--accent); }}
   h2 {{ font-size:17px; margin:2px 0 4px; }}
   .insight {{ color:var(--text-2); margin:0 0 8px; font-size:14px; }}
+  .tbl-wrap {{ overflow-x:auto; margin-bottom:8px; }}
+  .tbl {{ width:100%; border-collapse:collapse; font-size:13px; }}
+  .tbl th, .tbl td {{ padding:6px 8px; border-bottom:1px solid var(--line); text-align:left; white-space:nowrap; }}
+  .tbl th {{ color:var(--text-2); font-weight:600; }}
+  .tbl .num {{ text-align:right; font-variant-numeric:tabular-nums; }}
   footer {{ color:var(--muted); font-size:13px; padding-top:20px; padding-bottom:40px; }}
   footer a {{ color:var(--text-2); }}
   @media (max-width: 860px) {{

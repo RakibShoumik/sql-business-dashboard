@@ -228,3 +228,138 @@ SELECT DAYOFWEEK(order_datetime)    AS weekday_number,     -- 1 = Sunday ... 7 =
 FROM v_sales
 GROUP BY weekday_number, weekday, hour_of_day
 ORDER BY weekday_number, hour_of_day;
+
+-- @name: products_bought_together
+-- Q12. Which products are bought together? (market basket analysis, for bundles and cross-selling)
+--      Only the 200 products found in the most orders are paired, to keep the self-join fast.
+--      pct_of_a_orders_with_b = of the orders with product A, the share that also had product B.
+--      lift = how many times more often the two appear together than if they were bought independently
+--             (1 = no link; above 1 = bought together more than chance).
+WITH order_products AS (
+    SELECT DISTINCT invoice_no, stock_code
+    FROM v_sales
+),
+product_orders AS (
+    SELECT stock_code,
+           COUNT(*)                                             AS orders_with_product,
+           ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC, stock_code) AS popularity_rank
+    FROM order_products
+    GROUP BY stock_code
+),
+popular_lines AS (
+    SELECT op.invoice_no, op.stock_code
+    FROM order_products op
+    JOIN product_orders po ON po.stock_code = op.stock_code
+    WHERE po.popularity_rank <= 200
+),
+pairs AS (
+    SELECT a.stock_code AS product_a, b.stock_code AS product_b, COUNT(*) AS orders_together
+    FROM popular_lines a
+    JOIN popular_lines b ON b.invoice_no = a.invoice_no
+                        AND b.stock_code > a.stock_code      -- each pair once, never a product with itself
+    GROUP BY a.stock_code, b.stock_code
+)
+SELECT na.description                                                       AS product_a,
+       nb.description                                                       AS product_b,
+       pr.orders_together,
+       ROUND(100 * pr.orders_together / t.orders, 2)                        AS pct_of_all_orders,
+       ROUND(100 * pr.orders_together / pa.orders_with_product, 1)          AS pct_of_a_orders_with_b,
+       ROUND(100 * pr.orders_together / pb.orders_with_product, 1)          AS pct_of_b_orders_with_a,
+       ROUND(pr.orders_together * t.orders
+             / (pa.orders_with_product * pb.orders_with_product), 1)        AS lift
+FROM pairs pr
+JOIN product_orders pa ON pa.stock_code = pr.product_a
+JOIN product_orders pb ON pb.stock_code = pr.product_b
+JOIN products na       ON na.stock_code = pr.product_a
+JOIN products nb       ON nb.stock_code = pr.product_b
+CROSS JOIN (SELECT COUNT(DISTINCT invoice_no) AS orders FROM v_sales) t
+ORDER BY pr.orders_together DESC
+LIMIT 15;
+
+-- @name: benford_first_digit
+-- Q13. Audit check: do order totals follow Benford's law?
+--      In many natural sets of amounts, about 30% start with the digit 1 and only about 5% with 9
+--      (expected share of digit d = LOG10(1 + 1/d)). Auditors compare real amounts with this pattern;
+--      a digit that appears far more often than expected is a reason to ask questions, not proof of fraud.
+--      mean_absolute_deviation (MAD) summarises the gap: below 0.006 close, 0.006-0.012 acceptable,
+--      0.012-0.015 marginal, above 0.015 not conforming (Nigrini's thresholds for first digits).
+WITH order_totals AS (
+    SELECT invoice_no, SUM(line_revenue) AS total
+    FROM v_sales
+    GROUP BY invoice_no
+    HAVING total > 0
+),
+digits AS (   -- first significant digit: remove the decimal point and any leading zeros, take the first character
+    SELECT CAST(LEFT(TRIM(LEADING '0' FROM REPLACE(CAST(total AS CHAR), '.', '')), 1) AS UNSIGNED) AS first_digit
+    FROM order_totals
+),
+shares AS (
+    SELECT first_digit,
+           COUNT(*)                            AS orders,
+           COUNT(*) / SUM(COUNT(*)) OVER ()    AS actual_share,
+           LOG10(1 + 1 / first_digit)          AS benford_share
+    FROM digits
+    GROUP BY first_digit
+)
+SELECT first_digit,
+       orders,
+       ROUND(100 * actual_share, 2)                                AS actual_pct,
+       ROUND(100 * benford_share, 2)                               AS benford_pct,
+       ROUND(AVG(ABS(actual_share - benford_share)) OVER (), 4)    AS mean_absolute_deviation
+FROM shares
+ORDER BY first_digit;
+
+-- @name: order_total_bands
+-- Q13b. Follow-up to Q13: how many orders fall in each £10 band between £200 and £500?
+--       Shows where the extra orders starting with 3 come from.
+WITH order_totals AS (
+    SELECT invoice_no, SUM(line_revenue) AS total
+    FROM v_sales
+    GROUP BY invoice_no
+)
+SELECT FLOOR(total / 10) * 10 AS band_start,
+       COUNT(*)               AS orders
+FROM order_totals
+WHERE total >= 200 AND total < 500
+GROUP BY band_start
+ORDER BY band_start;
+
+-- @name: unusual_order_lines
+-- Q14. Audit check: which order lines are far larger than normal for that product?
+--      For each product, the average and standard deviation of the quantity per line are calculated with
+--      window functions. A line is flagged when its quantity is more than 10 standard deviations above
+--      the product's average (z-score > 10). Products with fewer than 30 lines are skipped.
+--      Fully reversed lines (is_reversed) are included on purpose: the check should be able to find
+--      the 74,215-jar order that was cancelled the same day.
+--      Note: a huge line also raises its own product's average and spread, so this test is cautious.
+WITH line_stats AS (
+    SELECT o.invoice_no, o.order_datetime, o.customer_id, l.stock_code, l.quantity, l.line_revenue, l.is_reversed,
+           AVG(l.quantity)         OVER (PARTITION BY l.stock_code) AS avg_quantity,
+           STDDEV_SAMP(l.quantity) OVER (PARTITION BY l.stock_code) AS sd_quantity,
+           COUNT(*)                OVER (PARTITION BY l.stock_code) AS product_lines
+    FROM orders o
+    JOIN order_lines l ON l.invoice_no = o.invoice_no
+    WHERE o.is_cancellation = FALSE
+      AND o.order_datetime < '2011-12-01'
+),
+flagged AS (
+    SELECT *, (quantity - avg_quantity) / sd_quantity AS z_score
+    FROM line_stats
+    WHERE product_lines >= 30
+      AND sd_quantity > 0
+      AND (quantity - avg_quantity) / sd_quantity > 10
+)
+SELECT f.invoice_no,
+       DATE(f.order_datetime)          AS order_date,
+       f.customer_id,
+       p.description,
+       f.quantity,
+       ROUND(f.avg_quantity, 1)        AS usual_quantity,
+       ROUND(f.z_score, 1)             AS z_score,
+       f.line_revenue,
+       IF(f.is_reversed, 'Yes', 'No')  AS cancelled_later,
+       COUNT(*) OVER ()                AS total_flagged_lines   -- counted before LIMIT, so it covers every flagged line
+FROM flagged f
+JOIN products p ON p.stock_code = f.stock_code
+ORDER BY f.line_revenue DESC
+LIMIT 15;

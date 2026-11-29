@@ -1,5 +1,7 @@
 # Online Retail: SQL Business Analysis and Dashboard
 
+[![sql-pipeline](https://github.com/RakibShoumik/sql-business-dashboard/actions/workflows/sql-pipeline.yml/badge.svg)](https://github.com/RakibShoumik/sql-business-dashboard/actions/workflows/sql-pipeline.yml)
+
 > **Personal portfolio project** by Syed Rakibul Hasan, started November 2026.
 > It is not client work or paid work. It uses only a free, public dataset.
 > Code written with help from an AI coding assistant (Claude); every query is commented and explained below.
@@ -7,8 +9,9 @@
 **[Open the interactive dashboard →](https://rakibshoumik.github.io/sql-business-dashboard/)**
 
 About a million raw sales records from a UK online gift retailer are loaded into **MySQL**, cleaned with SQL,
-reshaped into a **normalised database**, and used to answer **11 business questions** with SQL (CTEs, window
-functions, views). The answers feed an interactive dashboard.
+reshaped into a **normalised database**, checked with **10 automated data-quality tests**, and used to answer
+**14 business and audit questions** with SQL (CTEs, window functions, self-joins, views). The answers feed an
+interactive dashboard.
 
 ![Dashboard overview](images/dashboard_overview.png)
 
@@ -95,6 +98,17 @@ erDiagram
 A reconciliation query checks that every clean line and every pound of revenue arrived in the final tables
 (£18,926,266.18 in both).
 
+### Automated data-quality tests
+
+[`sql/05_data_quality_tests.sql`](sql/05_data_quality_tests.sql) runs 10 checks and prints PASS or FAIL for each:
+every clean line loaded, revenue reconciles to the penny, no empty orders, no unknown customers, every product named,
+no zero or negative sales, cancellation flags consistent, reversed lines in pairs, first-order dates correct, and the
+sales view inside the agreed period. All 10 pass on the full dataset.
+
+**GitHub Actions** ([workflow](.github/workflows/sql-pipeline.yml)) starts a fresh MySQL server on every change, rebuilds
+the database from a 25,000-line [sample](data/sample/), runs the tests and every business query, and fails the build if
+anything breaks.
+
 ## 5. Business questions and answers
 
 All figures cover two full years: **Year 1** = Dec 2009 – Nov 2010, **Year 2** = Dec 2010 – Nov 2011.
@@ -113,10 +127,15 @@ Revenue = completed orders, products only. SQL: [`sql/04_business_questions.sql`
 | Q9 | Is revenue from new or returning customers? | Mostly returning customers (about 90% of known-customer revenue in Year 2). New-customer revenue in Sep–Nov 2011 was **£267k against £473k** a year earlier, so growth relies on existing customers (the 2010 figure is somewhat high, because customers who bought before December 2009 look new) | CTE + conditional `SUM(CASE ...)` |
 | Q10 | How much is cancelled? | In a typical month **2.3%** of sales value. January 2011 (13.7%) is mostly one mistaken order | Conditional aggregation |
 | Q11 | When are orders placed? | Weekdays and Sundays, peaking **12:00–13:00**; almost no orders on Saturdays (30 in two years) | `DAYOFWEEK`, `HOUR` |
+| Q12 | Which products are bought together? | **Jumbo Bag Pink Polkadot + Jumbo Bag Red Retrospot** are in 1,405 orders; 63% of orders with the pink bag also have the red one (lift 6.2). Most top pairs are the same item in different designs, so mix-and-match bundles are a natural offer | Self-join on orders, `ROW_NUMBER()`, support and lift |
+| Q13 | *Audit check:* do order totals follow Benford's law? | **No** (mean absolute deviation 0.019; above 0.015 counts as not conforming). Totals starting with 3 are **20%** of orders against 12.5% expected, because orders of **£300–£320 are about twice as common** as orders just below £300: something happens at £300 that the business should explain | String functions, `LOG10`, `AVG() OVER ()` |
+| Q14 | *Audit check:* which order lines are unusually large? | **1,497 lines** are more than 10 standard deviations above their product's usual quantity. The check finds the 74,215-jar order on its own, and shows one customer's large orders placed twice (cancelled in January, re-ordered in April) | `AVG()` and `STDDEV_SAMP()` over `PARTITION BY`, z-scores |
 
 ![Products](images/dashboard_products.png)
 
 ![Customer segments and cohorts](images/dashboard_customers.png)
+
+![Audit checks: Benford test and unusual order lines](images/dashboard_audit.png)
 
 ### Recommendations
 
@@ -127,13 +146,16 @@ Revenue = completed orders, products only. SQL: [`sql/04_business_questions.sql`
 4. **Rebuild customer acquisition and second-order conversion.** New-customer revenue fell year on year, and only about 1 in 5 new customers orders again the next month;
    a follow-up offer after the first order is the clearest growth lever.
 5. **Collect customer IDs.** About a fifth of sales lines have no customer ID, which limits customer analysis.
+6. **Sell matching sets.** Customers often buy the same item in several designs; offer mix-and-match bundles.
+7. **Ask what happens at £300.** The cluster of orders just above £300 should be explained (for example a discount or
+   delivery threshold), and the 1,497 unusually large order lines should be reviewed before year-end figures are signed off.
 
 ## 6. Dashboard
 
 **Live:** https://rakibshoumik.github.io/sql-business-dashboard/
 
 The dashboard is a single web page built from the SQL results with Plotly (Python) and hosted free with GitHub Pages.
-It has KPI cards with year-on-year change and 10 interactive charts (hover for exact values).
+It has KPI cards with year-on-year change, 13 interactive charts (hover for exact values) and an audit table.
 Every chart's numbers come from a named query in `sql/04_business_questions.sql`; the query results are also saved as CSV
 files in [`results/`](results/).
 
@@ -156,7 +178,10 @@ mysql -u root < sql/01_create_schema.sql
 mysql -u root --local-infile=1 online_retail < sql/02_load_staging.sql
 mysql -u root --table online_retail < sql/03_transform.sql
 
-# 4. See the answers in the terminal ...
+# 4. Run the data-quality tests (every row should say PASS)
+mysql -u root --table online_retail < sql/05_data_quality_tests.sql
+
+# 5. See the answers in the terminal ...
 mysql -u root --table online_retail < sql/04_business_questions.sql
 
 # ... or build the dashboard (writes docs/index.html and results/*.csv)
@@ -174,7 +199,8 @@ sql-business-dashboard/
 │   ├── 01_create_schema.sql       # database, staging table, normalised tables, keys, constraints
 │   ├── 02_load_staging.sql        # LOAD DATA from CSV
 │   ├── 03_transform.sql           # profiling, cleaning rules, inserts, reversal flags, v_sales view, reconciliation
-│   └── 04_business_questions.sql  # the 11 business questions
+│   ├── 04_business_questions.sql  # the 14 business and audit questions
+│   └── 05_data_quality_tests.sql  # 10 PASS/FAIL checks
 ├── src/
 │   ├── prepare_data.py            # download + Excel-to-CSV (no cleaning here)
 │   └── build_dashboard.py         # runs the queries, saves results, builds the dashboard
@@ -182,6 +208,8 @@ sql-business-dashboard/
 ├── results/                       # query results as CSV
 ├── images/                        # screenshots for this README
 ├── data/raw/                      # dataset goes here (not stored in git)
+├── data/sample/                   # 25,000-line sample used by the automated tests
+├── .github/workflows/             # GitHub Actions: rebuild the database and run the tests on every change
 ├── requirements.txt
 └── README.md
 ```
@@ -192,4 +220,5 @@ sql-business-dashboard/
 - Write business definitions once (the `v_sales` view) so every question uses the same rules.
 - A single bad record can mislead a whole analysis: one cancelled bulk order would have put a storage jar in the top 10.
 - Window functions (`LAG`, `NTILE`, `FIRST_VALUE`, running totals) answer most business questions without leaving SQL.
-- Always reconcile: totals before and after the transformation must match.
+- Always reconcile: totals before and after the transformation must match, and turn those checks into tests that run automatically.
+- Audit techniques such as Benford's law and z-score outlier checks fit naturally in SQL, and they point to questions to ask, not to conclusions.

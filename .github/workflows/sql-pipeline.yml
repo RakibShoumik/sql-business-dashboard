@@ -1,0 +1,41 @@
+# Rebuilds the database from a small sample and runs the data-quality tests on every change.
+# If any test prints FAIL, or any SQL file has an error, the build fails and GitHub shows a red cross.
+name: sql-pipeline
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    services:
+      mysql:                                   # a throwaway MySQL server that exists only during this run
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Use the sample file in place of the full dataset
+        run: mkdir -p data/raw && cp data/sample/online_retail_sample.csv data/raw/online_retail_ii.csv
+
+      - name: Build the database (scripts 01 to 03)
+        run: |
+          mysql -h 127.0.0.1 -u root -e "SET GLOBAL local_infile = 1;"
+          mysql -h 127.0.0.1 -u root < sql/01_create_schema.sql
+          mysql -h 127.0.0.1 -u root --local-infile=1 online_retail < sql/02_load_staging.sql
+          mysql -h 127.0.0.1 -u root --table online_retail < sql/03_transform.sql
+
+      - name: Run the data-quality tests (script 05)
+        run: |
+          mysql -h 127.0.0.1 -u root --table online_retail < sql/05_data_quality_tests.sql | tee test_results.txt
+          if grep -q "FAIL" test_results.txt; then echo "A data-quality test failed"; exit 1; fi
+
+      - name: Check that every business question runs (script 04)
+        run: mysql -h 127.0.0.1 -u root online_retail < sql/04_business_questions.sql > /dev/null
